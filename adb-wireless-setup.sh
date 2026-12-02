@@ -13,7 +13,7 @@ elif [ -x "$SCRCPY_DIR/adb" ]; then
 fi
 [ -x "$ADB" ] || { echo "ERROR: adb not found. Run install.sh first." >&2; exit 1; }
 
-SERIAL=$("$ADB" devices | awk '/device$/ && $1 !~ /:/{print $1; exit}')
+SERIAL=$("$ADB" devices | awk '/device$/ && $1 !~ /:/ && $1 !~ /_tcp/{print $1; exit}')
 if [ -z "$SERIAL" ]; then
   echo "ERROR: no USB device found. Plug in the device first." >&2
   exit 1
@@ -41,10 +41,29 @@ echo "Connecting over Wi-Fi at $DEVICE_IP:5555 ..."
 "$ADB" connect "$DEVICE_IP:5555"
 
 # Remember for scrcpy-remote.sh --tcp
+# Also save to favorites so this device auto-connects in the future
 CFG_DIR="$HOME/.config/android-scrcpy-remote"
 mkdir -p "$CFG_DIR"
 echo "$DEVICE_IP:5555" > "$CFG_DIR/last-device"
 echo "Remembered $DEVICE_IP:5555 in $CFG_DIR/last-device"
+
+# Auto-add to favorites
+FAVORITES_FILE="$CFG_DIR/favorites.json"
+if [ ! -f "$FAVORITES_FILE" ]; then
+  echo '[]' > "$FAVORITES_FILE"
+fi
+python3 -c "
+import json
+with open('$FAVORITES_FILE') as f:
+    data = json.load(f)
+if '$DEVICE_IP:5555' not in data:
+    data.append('$DEVICE_IP:5555')
+    with open('$FAVORITES_FILE', 'w') as f:
+        json.dump(data, f, indent=2)
+    print('  -> Also added to favorites list')
+else:
+    print('  -> Already in favorites')
+" 2>/dev/null || true
 
 echo ""
 echo "Done. You can now unplug USB."

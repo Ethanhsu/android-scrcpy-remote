@@ -12,9 +12,11 @@ Features:
     - Refresh button to rescan
     - Per-device status indicator
     - scrcpy args field (e.g. -m 1080 for lower resolution)
+    - Favorites list: save TCP/IP devices for auto-connect on every launch
 """
 import os
 import re
+import json
 import subprocess
 import sys
 import threading
@@ -56,6 +58,45 @@ def find_adb():
     return None
 
 CREATE_NO_WINDOW = 0x08000000
+
+# --- Favorites storage ---------------------------------------------------
+def _config_dir():
+    cfg = os.path.join(os.path.expanduser("~"), ".config", "android-scrcpy-remote")
+    os.makedirs(cfg, exist_ok=True)
+    return cfg
+
+def _favorites_path():
+    return os.path.join(_config_dir(), "favorites.json")
+
+def load_favorites():
+    """Load favorites list; return a list of ip:port strings."""
+    path = _favorites_path()
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return []
+
+def save_favorites(favs):
+    """Save favorites list as JSON."""
+    path = _favorites_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(favs, f, indent=2)
+
+def connect_all_favorites(adb):
+    """Attempt to adb connect all favorite devices (non-destructive).
+    If a favorite is already connected, adb connect is a no-op.
+    Returns list of (ip, ok) tuples for logging.
+    """
+    results = []
+    for fav in load_favorites():
+        ok, _ = adb_connect_retry(adb, fav)
+        results.append((fav, ok))
+    return results
 
 def adb_connect_retry(adb, serial, attempts=8, delay=1.5, timeout=8):
     """'adb connect <serial>' with retry/backoff (no USB required).
@@ -126,9 +167,24 @@ def get_devices(adb):
         tm = re.search(r"model:(\S+)", info)
         if tm:
             model = tm.group(1)
-        transport = "Wi-Fi" if ":" in serial else "USB"
+        transport = "Wi-Fi" if _is_wifi_serial(serial) else "USB"
         devices.append((serial, model, transport))
     return devices
+
+
+def _is_wifi_serial(serial):
+    """Detect if a serial string indicates a TCP/IP/Wireless ADB connection.
+    Covers classic ip:port format and Android 11+ wireless adb serials like
+    adb-<id>._adb-tls-connect._tcp.
+    """
+    if ":" in serial:
+        return True
+    s = serial.lower()
+    # Android 11+ wireless adb serials end with _tcp
+    if "_tcp" in s:
+        return True
+    return False
+
 
 class App:
     def __init__(self, root):
@@ -140,8 +196,8 @@ class App:
         self.running = {}          # serial -> subprocess.Popen
 
         root.title("scrcpy — Android Remote Control")
-        root.geometry("680x600")
-        root.minsize(520, 440)
+        root.geometry("720x640")
+        root.minsize(560, 480)
 
         # --- Scrcpy status bar ---
         top = ttk.Frame(root, padding=8)
@@ -154,6 +210,15 @@ class App:
             ttk.Label(top, text=f"  adb: {self.adb}", foreground="#060").pack(side="left")
         else:
             ttk.Label(top, text="  adb.exe NOT FOUND", foreground="#c00").pack(side="left")
+
+        # --- Favorites bar ---
+        fav_frame = ttk.Frame(root, padding=(8, 4))
+        fav_frame.pack(fill="x")
+        ttk.Label(fav_frame, text="Favorites:").pack(side="left")
+        self.fav_label = ttk.Label(fav_frame, text="(none)", foreground="#888")
+        self.fav_label.pack(side="left", padx=6)
+        self.btn_manage_favs = ttk.Button(fav_frame, text="Manage favorites", command=self.show_favorites_dialog)
+        self.btn_manage_favs.pack(side="right")
 
         # --- Device list frame ---
         list_frame = ttk.LabelFrame(root, text="Connected devices", padding=6)
@@ -277,6 +342,133 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    # ---------- Favorites management ----------
+    def show_favorites_dialog(self):
+        """Show a dialog to manage the favorites list."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Manage Favorites")
+        dlg.geometry("520x420")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        ttk.Label(dlg, text="Saved TCP/IP devices (auto-connected on launch)").pack(pady=(10, 4))
+
+        # Listbox with scrollbar
+        list_frame = ttk.Frame(dlg)
+        list_frame.pack(fill="both", expand=True, padx=10, pady=4)
+
+        sb = ttk.Scrollbar(list_frame, orient="vertical")
+        sb.pack(side="right", fill="y")
+
+        lb = tk.Listbox(list_frame, yscrollcommand=sb.set, height=10)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.config(command=lb.yview)
+
+        for fav in load_favorites():
+            lb.insert("end", fav)
+
+        def update_list():
+            lb.delete(0, "end")
+            for fav in load_favorites():
+                lb.insert("end", fav)
+            self._update_fav_bar()
+
+        def on_delete(event):
+            sel = lb.curselection()
+            if sel:
+                self._remove_from_list([sel[0]])
+                update_list()
+        dlg.bind("<Delete>", on_delete)
+
+        # Buttons row 1
+        btn_frame1 = ttk.Frame(dlg)
+        btn_frame1.pack(fill="x", padx=10, pady=(4, 0))
+        ttk.Button(btn_frame1, text="Add", command=lambda: self._add_favorite_dialog(dlg, lb, update_list)).pack(side="left", padx=4)
+        ttk.Button(btn_frame1, text="Remove selected", command=lambda: self._remove_favorite_from_list(lb, update_list)).pack(side="left", padx=4)
+        ttk.Button(btn_frame1, text="Auto-connect all", command=lambda: self._auto_connect_favorites_thread(dlg)).pack(side="left", padx=4)
+
+        # Buttons row 2
+        btn_frame2 = ttk.Frame(dlg)
+        btn_frame2.pack(fill="x", padx=10, pady=(4, 10))
+        ttk.Button(btn_frame2, text="Close", command=dlg.destroy).pack(side="right")
+
+        self._update_fav_bar()
+
+    def _add_favorite_dialog(self, parent_dlg, listbox, update_list):
+        """Ask for IP:port and add to favorites."""
+        # Default: use any currently-listed Wi-Fi device's IP
+        default_ip = ""
+        for serial, _m, t in self.devices:
+            if t == "Wi-Fi" and ":" in serial:
+                default_ip = serial.split(":")[0]
+                break
+
+        target = simpledialog.askstring(
+            "Add Favorite",
+            "Device IP (or IP:port) to add:\n(e.g. 192.168.22.114:5555 or just 192.168.22.114)",
+            initialvalue=default_ip,
+            parent=parent_dlg,
+        )
+        if not target:
+            return
+        target = target.strip()
+        if not target:
+            return
+
+        # Ensure port is present
+        if ":" not in target:
+            target = f"{target}:5555"
+
+        favs = load_favorites()
+        if target in favs:
+            messagebox.showinfo("Already exists", f"'{target}' is already in favorites.", parent=parent_dlg)
+            return
+
+        favs.append(target)
+        save_favorites(favs)
+        update_list()
+        self.log(f"Added to favorites: {target}")
+
+        # Auto-connect immediately
+        def work():
+            ok, _ = adb_connect_retry(self.adb, target)
+            self.root.after(0, self.refresh)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _remove_favorite_from_list(self, listbox, update_list):
+        sel = listbox.curselection()
+        if not sel:
+            messagebox.showinfo("No selection", "Select a device to remove.", parent=self.root)
+            return
+        self._remove_from_list(list(sel))
+        update_list()
+
+    def _remove_from_list(self, indices):
+        for idx in sorted(indices, reverse=True):
+            favs = load_favorites()
+            if idx < len(favs):
+                favs.pop(idx)
+                save_favorites(favs)
+
+    def _auto_connect_favorites_thread(self, parent_dlg):
+        """Attempt to connect all favorites (non-blocking)."""
+        self.log("Auto-connecting favorites…")
+        results = connect_all_favorites(self.adb)
+        for fav, ok in results:
+            if ok:
+                self.log(f"  [OK  ] {fav}")
+            else:
+                self.log(f"  [FAIL] {fav}")
+        self.root.after(0, self.refresh)
+        self.root.after(3000, lambda: messagebox.showinfo("Done", "Auto-connect attempt complete.", parent=parent_dlg))
+
+    def _update_fav_bar(self):
+        favs = load_favorites()
+        if not favs:
+            self.fav_label.configure(text="(none)", foreground="#888")
+        else:
+            self.fav_label.configure(text=f"{len(favs)} device(s)", foreground="#666")
+
     def _update_devices(self, devs):
         self.devices = devs
         self.tree.delete(*self.tree.get_children())
@@ -309,6 +501,48 @@ class App:
             vals = list(vals)
             vals[0] = prefix + vals[0].lstrip("☑☐ ").strip()
             self.tree.item(serial, values=vals)
+
+    # ---------- device right-click context menu ----------
+    def on_tree_button3(self, event):
+        """Right-click on a device row: offer 'Add to Favorites' for TCP devices."""
+        row = self.tree.identify_row(event.y)
+        if not row or row not in self.tree.get_children():
+            return
+        vals = self.tree.item(row, "values")
+        if not vals:
+            return
+        serial = vals[0].lstrip("☑☐ ").strip()
+        transport = vals[2] if len(vals) > 2 else ""
+        # Only offer for TCP/Wi-Fi devices
+        if transport != "Wi-Fi":
+            return
+        # Show context menu
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(
+            label="Add to favorites",
+            command=lambda s=serial: self._add_tcp_to_favorites(s),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _add_tcp_to_favorites(self, serial):
+        """Add a TCP device serial to favorites (non-blocking connect)."""
+        favs = load_favorites()
+        if serial in favs:
+            messagebox.showinfo("Already exists",
+                f"'{serial}' is already in favorites.", parent=self.root)
+            return
+        favs.append(serial)
+        save_favorites(favs)
+        self.log(f"Added to favorites: {serial}")
+        self._update_fav_bar()
+        # Auto-connect in background
+        def work():
+            ok, _ = adb_connect_retry(self.adb, serial)
+            self.root.after(0, self.refresh)
+        threading.Thread(target=work, daemon=True).start()
 
     # ---------- selection ----------
     def on_tree_click(self, event):
@@ -469,6 +703,7 @@ def main():
 
     # Bind tree click for checkbox toggle
     app.tree.bind("<Button-1>", app.on_tree_click)
+    app.tree.bind("<Button-3>", app.on_tree_button3)
 
     try:
         root.mainloop()

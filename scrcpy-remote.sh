@@ -8,7 +8,9 @@
 #   --tcp              Force TCP/IP mode (uses remembered IP or --ip)
 #   --ip <addr>        TCP device address, e.g. 192.168.1.50:5555
 #   --list             List connected ADB devices and exit
-#   --status           Show device status and exit
+#   --list-favorites   List saved favorite devices
+#   --add-favorite <ip:port>  Add a device to the favorites list
+#   --remove-favorite <ip:port> Remove a device from the favorites list
 #   --help             Show help
 # Anything else is passed through to scrcpy.
 set -euo pipefail
@@ -17,6 +19,7 @@ SCRCPY_DIR="$HOME/tools/scrcpy"
 export PATH="$SCRCPY_DIR:$PATH"
 CFG_DIR="$HOME/.config/android-scrcpy-remote"
 LAST_DEVICE_FILE="$CFG_DIR/last-device"
+FAVORITES_FILE="$CFG_DIR/favorites.json"
 ADB=""
 # Prefer a full platform-tools adb if present (has adb + full tooling),
 # otherwise use the adb bundled with scrcpy.
@@ -32,6 +35,84 @@ fi
 
 usage() {
   grep '^#   ' "$0" | sed 's/^#   //'
+}
+
+# --- Favorites helpers -------------------------------------------------
+ensure_favorites_file() {
+  mkdir -p "$CFG_DIR"
+  if [ ! -f "$FAVORITES_FILE" ]; then
+    echo '[]' > "$FAVORITES_FILE"
+  fi
+}
+
+get_favorites() {
+  ensure_favorites_file
+  python3 -c "
+import json, sys
+with open('$FAVORITES_FILE') as f:
+    data = json.load(f)
+for entry in data:
+    print(entry)
+" 2>/dev/null || true
+}
+
+add_favorite() {
+  ensure_favorites_file
+  local target="$1"
+  python3 -c "
+import json
+with open('$FAVORITES_FILE') as f:
+    data = json.load(f)
+if '$target' not in data:
+    data.append('$target')
+    with open('$FAVORITES_FILE', 'w') as f:
+        json.dump(data, f, indent=2)
+    print('Added: $target')
+else:
+    print('Already in favorites: $target')
+"
+}
+
+remove_favorite() {
+  ensure_favorites_file
+  local target="$1"
+  python3 -c "
+import json
+with open('$FAVORITES_FILE') as f:
+    data = json.load(f)
+before = len(data)
+data = [x for x in data if x != '$target']
+if len(data) < before:
+    with open('$FAVORITES_FILE', 'w') as f:
+        json.dump(data, f, indent=2)
+    print('Removed: $target')
+else:
+    print('Not in favorites: $target')
+"
+}
+
+list_favorites() {
+  ensure_favorites_file
+  local count=0
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    echo "  $line"
+    count=$((count + 1))
+  done < <(get_favorites)
+  if [ "$count" -eq 0 ]; then
+    echo "  (none — use --add-favorite <ip:port> to add devices)"
+  else
+    echo ""
+    echo "  ($count device(s) in favorites)"
+  fi
+}
+
+connect_favorites() {
+  while IFS= read -r fav; do
+    [ -z "$fav" ] && continue
+    echo "  Auto-connecting favorite: $fav"
+    "$ADB" connect "$fav" >/dev/null 2>&1 || true
+  done < <(get_favorites)
 }
 
 MODE="auto"
@@ -58,6 +139,21 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     --help) usage; exit 0 ;;
+    --list-favorites)
+      echo "Favorite TCP devices:"
+      list_favorites
+      exit 0
+      ;;
+    --add-favorite)
+      [ $# -ge 2 ] || { echo "ERROR: --add-favorite needs ip:port" >&2; exit 1; }
+      add_favorite "$2"
+      exit 0
+      ;;
+    --remove-favorite)
+      [ $# -ge 2 ] || { echo "ERROR: --remove-favorite needs ip:port" >&2; exit 1; }
+      remove_favorite "$2"
+      exit 0
+      ;;
     *) break ;;
   esac
 done
@@ -67,8 +163,11 @@ ensure_device() {
   local want_mode="$1"
   local serial
   if [ "$want_mode" = "tcp" ]; then
-    # Pick the TCP device (serial contains ':')
-    serial=$("$ADB" devices | awk '/device$/ && $1 ~ /:/{print $1; exit}')
+    # Auto-connect favorites first
+    echo "Checking favorite devices..."
+    connect_favorites
+    # Pick the TCP device (serial contains ':' or ends with _tcp)
+    serial=$(echo "$("$ADB" devices)" | awk '/device$/ && ($1 ~ /:/ || $1 ~ /_tcp/){print $1; exit}')
     if [ -z "$serial" ] && [ -n "$TCP_IP" ]; then
       "$ADB" connect "$TCP_IP" >/dev/null 2>&1 || true
       serial=$("$ADB" devices | awk -v ip="$TCP_IP" '$1==ip && /device$/{print $1; exit}')
@@ -95,8 +194,8 @@ ensure_device() {
     echo "$serial"
     return
   fi
-  # USB mode: serial without ':'
-  serial=$("$ADB" devices | awk '/device$/ && $1 !~ /:/{print $1; exit}')
+  # USB mode: serial without ':' and without '_tcp'
+  serial=$("$ADB" devices | awk '/device$/ && $1 !~ /:/ && $1 !~ /_tcp/{print $1; exit}')
   if [ -z "$serial" ]; then
     echo "ERROR: no USB ADB device found." >&2
     echo "  - Connect device via USB, enable USB debugging, accept RSA prompt." >&2
@@ -117,7 +216,7 @@ if [ "$MODE" = "tcp" ]; then
   exec scrcpy --serial "$SERIAL" "${SCRCPY_ARGS[@]}"
 else
   # auto: prefer USB, fall back to TCP remembered device
-  USB_SERIAL=$("$ADB" devices 2>/dev/null | awk '/device$/ && $1 !~ /:/{print $1; exit}' || true)
+  USB_SERIAL=$("$ADB" devices 2>/dev/null | awk '/device$/ && $1 !~ /:/ && $1 !~ /_tcp/{print $1; exit}' || true)
   if [ "$MODE" = "usb" ] || [ -n "$USB_SERIAL" ]; then
     if [ "$MODE" = "usb" ] && [ -z "$USB_SERIAL" ]; then
       SERIAL=$(ensure_device usb)

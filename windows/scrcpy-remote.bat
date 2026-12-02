@@ -10,6 +10,9 @@ rem   scrcpy-remote.bat --usb           only consider USB devices
 rem   scrcpy-remote.bat --tcp           only consider TCP/IP ADB devices
 rem   scrcpy-remote.bat --serial <id>   target a specific device (e.g. 192.168.22.114:5555)
 rem   scrcpy-remote.bat --list          list ADB devices and exit
+rem   scrcpy-remote.bat --list-favorites  list saved favorite devices
+rem   scrcpy-remote.bat --add-favorite <ip:port>  Add a TCP device to favorites
+rem   scrcpy-remote.bat --remove-favorite <ip:port> Remove a device from favorites
 rem   scrcpy-remote.bat <scrcpy args>   pass straight to scrcpy (e.g. -m 1080 -f)
 rem
 rem NOTE: scrcpy itself fully supports multiple devices. To mirror several at
@@ -38,6 +41,9 @@ if "%~1"=="--tcp" ( set MODE=tcp & shift & goto parse )
 if "%~1"=="--serial" goto serial
 if "%~1"=="--list" ( "%ADB%" devices -l & pause & exit /b 0 )
 if "%~1"=="--help" ( echo See the header comments of this script & pause & exit /b 0 )
+if "%~1"=="--list-favorites" ( call :list_favorites & exit /b 0 )
+if "%~1"=="--add-favorite" ( call :add_favorite "%~2" & exit /b 0 )
+if "%~1"=="--remove-favorite" ( call :remove_favorite "%~2" & exit /b 0 )
 set "EXTRA_ARGS=%EXTRA_ARGS% %~1"
 shift
 goto parse
@@ -56,6 +62,7 @@ goto parse
 :collect
 rem Write one device serial per line to stdout (USB first, then TCP/IP).
 "%ADB%" devices 2>nul > "%DEVS%"
+if "%MODE%"=="tcp" call :connect_favorites
 if not "%MODE%"=="tcp" (
   for /f "tokens=1" %%a in ('findstr /r "device" "%DEVS%" ^| findstr /r /v ":" ^| findstr /r /v "attached"') do (
     echo %%a
@@ -144,6 +151,60 @@ rem %~1 = serial; find its line number in PICK, compare to CHOICE.
 set "LINENO="
 for /f "tokens=1" %%n in ('findstr /r "%~1" "%PICK%"') do set "LINENO=%%n"
 for /f "tokens=1" %%n in ("%LINENO%") do if "%%n"=="%CHOICE%" set "SERIAL=%~1"
+goto :eof
+
+rem === Favorites (favorites.json) ===
+:ensure_favorites_dir
+if not exist "%USERPROFILE%\.config\android-scrcpy-remote" mkdir "%USERPROFILE%\.config\android-scrcpy-remote"
+if not exist "%USERPROFILE%\.config\android-scrcpy-remote\favorites.json" echo [] > "%USERPROFILE%\.config\android-scrcpy-remote\favorites.json"
+goto :eof
+
+:list_favorites
+echo Favorite TCP devices:
+for /f "tokens=*" %%a in ('python3 -c "import json; data=json.load(open(r'%USERPROFILE%\.config\android-scrcpy-remote\favorites.json')); [print(x) for x in data]" 2^>nul') do echo   %%a
+if not defined _FAV_COUNT echo   ^(none^)
+echo.
+goto :eof
+
+:add_favorite
+if "%~1"=="" ( echo ERROR: --add-favorite needs ip:port & exit /b 1 )
+call :ensure_favorites_dir
+python3 -c "
+import json
+path = r'%USERPROFILE%\.config\android-scrcpy-remote\favorites.json'
+with open(path) as f: data = json.load(f)
+if '%~1' not in data:
+    data.append('%~1')
+    with open(path, 'w') as f: json.dump(data, f, indent=2)
+    print('Added: %~1')
+else:
+    print('Already in favorites: %~1')
+"
+goto :eof
+
+:remove_favorite
+if "%~1"=="" ( echo ERROR: --remove-favorite needs ip:port & exit /b 1 )
+call :ensure_favorites_dir
+python3 -c "
+import json
+path = r'%USERPROFILE%\.config\android-scrcpy-remote\favorites.json'
+with open(path) as f: data = json.load(f)
+before = len(data)
+data = [x for x in data if x != '%~1']
+if len(data) < before:
+    with open(path, 'w') as f: json.dump(data, f, indent=2)
+    print('Removed: %~1')
+else:
+    print('Not in favorites: %~1')
+"
+goto :eof
+
+:connect_favorites
+echo Checking favorite devices...
+for /f "tokens=*" %%a in ('python3 -c "import json; data=json.load(open(r'%USERPROFILE%\.config\android-scrcpy-remote\favorites.json')); [print(x) for x in data]" 2^>nul') do (
+  echo   Auto-connecting %%a
+  "%ADB%" connect "%%a" >nul 2>&1
+)
 goto :eof
 
 :launch
