@@ -546,7 +546,9 @@ class App:
 
     # ---------- selection ----------
     def on_tree_click(self, event):
-        """Toggle checkbox on tree click."""
+        """Toggle checkbox on left-click only (right-click goes to context menu)."""
+        if event.num == 3:
+            return
         item = self.tree.identify_row(event.y)
         if not item:
             return
