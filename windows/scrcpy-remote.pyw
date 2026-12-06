@@ -13,6 +13,8 @@ Features:
     - Per-device status indicator
     - scrcpy args field (e.g. -m 1080 for lower resolution)
     - Favorites list: save TCP/IP devices for auto-connect on every launch
+    - Nicknames / device names: favorites show "IP — name", device list has
+      a Name column (favorite nickname first, else getprop device model)
 """
 import os
 import re
@@ -86,6 +88,36 @@ def save_favorites(favs):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         json.dump(favs, f, indent=2)
+
+# --- Favorite nicknames (sidecar file) -----------------------------------
+# Nicknames live in a SEPARATE file so favorites.json stays a plain list of
+# ip:port strings — the .bat/.sh launchers and other tools keep working.
+def _names_path():
+    return os.path.join(_config_dir(), "favorite_names.json")
+
+def load_favorite_names():
+    """Load {ip:port: nickname} map."""
+    path = _names_path()
+    try:
+        with open(path, "r") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items() if str(v).strip()}
+    except (FileNotFoundError, json.JSONDecodeError):
+        pass
+    return {}
+
+def save_favorite_name(addr, name):
+    """Set (or clear, with name='') the nickname for one favorite address."""
+    names = load_favorite_names()
+    name = (name or "").strip()
+    if name:
+        names[addr] = name
+    else:
+        names.pop(addr, None)
+    os.makedirs(_config_dir(), exist_ok=True)
+    with open(_names_path(), "w") as f:
+        json.dump(names, f, indent=2)
 
 def connect_all_favorites(adb):
     """Attempt to adb connect all favorite devices (non-destructive).
@@ -186,6 +218,21 @@ def _is_wifi_serial(serial):
     return False
 
 
+def get_device_name(adb, serial, timeout=4):
+    """Human-readable device name via 'getprop ro.product.model' (e.g. ZEC500).
+    Returns '' if the device doesn't answer in time."""
+    try:
+        out = subprocess.check_output(
+            [adb, "-s", serial, "shell", "getprop ro.product.model"],
+            timeout=timeout,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        ).decode("utf-8", errors="replace").strip()
+        return out or ""
+    except Exception:
+        return ""
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -194,10 +241,12 @@ class App:
         self.devices = []          # list of (serial, model, transport)
         self.check_vars = {}       # serial -> BooleanVar
         self.running = {}          # serial -> subprocess.Popen
+        self.name_cache = {}       # serial -> friendly device name (getprop)
+        self.live_names = {}       # serial -> name shown in the device list
 
         root.title("scrcpy — Android Remote Control")
-        root.geometry("720x640")
-        root.minsize(560, 480)
+        root.geometry("880x640")
+        root.minsize(640, 480)
 
         # --- Scrcpy status bar ---
         top = ttk.Frame(root, padding=8)
@@ -215,26 +264,29 @@ class App:
         fav_frame = ttk.Frame(root, padding=(8, 4))
         fav_frame.pack(fill="x")
         ttk.Label(fav_frame, text="Favorites:").pack(side="left")
-        self.fav_label = ttk.Label(fav_frame, text="(none)", foreground="#888")
-        self.fav_label.pack(side="left", padx=6)
         self.btn_manage_favs = ttk.Button(fav_frame, text="Manage favorites", command=self.show_favorites_dialog)
         self.btn_manage_favs.pack(side="right")
+        self.fav_label = ttk.Label(fav_frame, text="(none)", foreground="#888",
+                                   wraplength=600, justify="left")
+        self.fav_label.pack(side="left", padx=6, fill="x", expand=True)
 
         # --- Device list frame ---
         list_frame = ttk.LabelFrame(root, text="Connected devices", padding=6)
         list_frame.pack(fill="both", expand=True, padx=8, pady=4)
 
-        # Treeview with checkbox column + serial + model + transport + status
-        cols = ("serial", "model", "transport", "status")
+        # Treeview with checkbox column + serial + name + model + transport + status
+        cols = ("serial", "name", "model", "transport", "status")
         self.tree = ttk.Treeview(list_frame, columns=cols, selectmode="browse", show="headings")
         self.tree.heading("serial", text="Serial")
+        self.tree.heading("name", text="Name")
         self.tree.heading("model", text="Model")
         self.tree.heading("transport", text="Transport")
         self.tree.heading("status", text="Status")
-        self.tree.column("serial", width=180, anchor="w")
-        self.tree.column("model", width=100, anchor="w")
+        self.tree.column("serial", width=170, anchor="w")
+        self.tree.column("name", width=150, anchor="w")
+        self.tree.column("model", width=90, anchor="w")
         self.tree.column("transport", width=60, anchor="center")
-        self.tree.column("status", width=120, anchor="w")
+        self.tree.column("status", width=100, anchor="w")
         self.tree.pack(fill="both", expand=True)
 
         # Scrollbar
@@ -295,7 +347,17 @@ class App:
 
         def scan():
             devs = get_devices(self.adb)
-            self.root.after(0, lambda: self._update_devices(devs))
+            # Fetch friendly device names (getprop ro.product.model) on the
+            # worker thread; cached per serial so refreshes stay fast.
+            names = {}
+            for serial, model, _transport in devs:
+                nm = self.name_cache.get(serial)
+                if not nm:
+                    nm = get_device_name(self.adb, serial)
+                    if nm:
+                        self.name_cache[serial] = nm
+                names[serial] = nm or model or ""
+            self.root.after(0, lambda: self._update_devices(devs, names))
 
         threading.Thread(target=scan, daemon=True).start()
 
@@ -364,14 +426,13 @@ class App:
         lb.pack(side="left", fill="both", expand=True)
         sb.config(command=lb.yview)
 
-        for fav in load_favorites():
-            lb.insert("end", fav)
-
         def update_list():
             lb.delete(0, "end")
             for fav in load_favorites():
-                lb.insert("end", fav)
+                lb.insert("end", self._fav_display(fav))
             self._update_fav_bar()
+
+        update_list()
 
         def on_delete(event):
             sel = lb.curselection()
@@ -384,6 +445,7 @@ class App:
         btn_frame1 = ttk.Frame(dlg)
         btn_frame1.pack(fill="x", padx=10, pady=(4, 0))
         ttk.Button(btn_frame1, text="Add", command=lambda: self._add_favorite_dialog(dlg, lb, update_list)).pack(side="left", padx=4)
+        ttk.Button(btn_frame1, text="Rename…", command=lambda: self._rename_favorite_dialog(lb, update_list)).pack(side="left", padx=4)
         ttk.Button(btn_frame1, text="Remove selected", command=lambda: self._remove_favorite_from_list(lb, update_list)).pack(side="left", padx=4)
         ttk.Button(btn_frame1, text="Auto-connect all", command=lambda: self._auto_connect_favorites_thread(dlg)).pack(side="left", padx=4)
 
@@ -424,10 +486,21 @@ class App:
             messagebox.showinfo("Already exists", f"'{target}' is already in favorites.", parent=parent_dlg)
             return
 
+        # Optional nickname — prefill with the live device name if it's connected now
+        default_nick = self.live_names.get(target, "")
+        nick = simpledialog.askstring(
+            "Set Nickname",
+            f"Nickname for {target} (optional):",
+            initialvalue=default_nick,
+            parent=parent_dlg,
+        )
+        if nick is not None and nick.strip():
+            save_favorite_name(target, nick)
+
         favs.append(target)
         save_favorites(favs)
         update_list()
-        self.log(f"Added to favorites: {target}")
+        self.log(f"Added to favorites: {self._fav_display(target)}")
 
         # Auto-connect immediately
         def work():
@@ -447,8 +520,32 @@ class App:
         for idx in sorted(indices, reverse=True):
             favs = load_favorites()
             if idx < len(favs):
-                favs.pop(idx)
+                addr = favs.pop(idx)
                 save_favorites(favs)
+                save_favorite_name(addr, "")   # drop the stale nickname too
+
+    def _rename_favorite_dialog(self, listbox, update_list):
+        """Set/change the nickname shown after a favorite's IP."""
+        sel = listbox.curselection()
+        if not sel:
+            messagebox.showinfo("No selection", "Select a favorite to rename.", parent=self.root)
+            return
+        favs = load_favorites()
+        if sel[0] >= len(favs):
+            return
+        addr = favs[sel[0]]
+        current = load_favorite_names().get(addr, "")
+        nick = simpledialog.askstring(
+            "Set Nickname",
+            f"Nickname for {addr}\n(empty = fall back to the device name):",
+            initialvalue=current,
+            parent=self.root,
+        )
+        if nick is None:
+            return
+        save_favorite_name(addr, nick)
+        update_list()
+        self.log(f"Favorite {addr} → {nick.strip() or '(device name)'}")
 
     def _auto_connect_favorites_thread(self, parent_dlg):
         """Attempt to connect all favorites (non-blocking)."""
@@ -462,15 +559,30 @@ class App:
         self.root.after(0, self.refresh)
         self.root.after(3000, lambda: messagebox.showinfo("Done", "Auto-connect attempt complete.", parent=parent_dlg))
 
+    def _fav_display(self, addr, names=None, live=None):
+        """'ip:port — name' for display. Name = favorite nickname, else the
+        live device name of the currently-connected serial, else just the addr."""
+        if names is None:
+            names = load_favorite_names()
+        if live is None:
+            live = getattr(self, "live_names", {})
+        nick = (names.get(addr) or live.get(addr) or "").strip()
+        return f"{addr} — {nick}" if nick else addr
+
     def _update_fav_bar(self):
         favs = load_favorites()
         if not favs:
             self.fav_label.configure(text="(none)", foreground="#888")
         else:
-            self.fav_label.configure(text=f"{len(favs)} device(s)", foreground="#666")
+            names = load_favorite_names()
+            live = getattr(self, "live_names", {})
+            text = "  ·  ".join(self._fav_display(f, names, live) for f in favs)
+            self.fav_label.configure(text=text, foreground="#666")
 
-    def _update_devices(self, devs):
+    def _update_devices(self, devs, names=None):
         self.devices = devs
+        self.live_names = names or {}
+        fav_names = load_favorite_names()
         self.tree.delete(*self.tree.get_children())
         self.check_vars.clear()
 
@@ -478,8 +590,10 @@ class App:
             var = tk.BooleanVar(value=True)   # default: selected
             self.check_vars[serial] = var
             status = "running" if serial in self.running and self.running[serial].poll() is None else "idle"
+            # Favorite nickname wins; else the fetched device name; else model code
+            name = fav_names.get(serial) or self.live_names.get(serial) or model
             self.tree.insert("", "end", iid=serial,
-                             values=(serial, model, transport, status))
+                             values=(serial, name, model, transport, status))
             # Bind checkbox via tag — use a small trick: show a ☑/☐ prefix in serial column
             self._update_row_icon(serial)
 
@@ -487,6 +601,7 @@ class App:
             self.log("No ADB devices found.")
         else:
             self.log(f"Found {len(devs)} device(s).")
+        self._update_fav_bar()
 
     def _update_row_icon(self, serial):
         var = self.check_vars.get(serial)
@@ -512,7 +627,7 @@ class App:
         if not vals:
             return
         serial = vals[0].lstrip("☑☐ ").strip()
-        transport = vals[2] if len(vals) > 2 else ""
+        transport = vals[3] if len(vals) > 3 else ""
         # Only offer for TCP/Wi-Fi devices
         if transport != "Wi-Fi":
             return
@@ -528,15 +643,20 @@ class App:
             menu.grab_release()
 
     def _add_tcp_to_favorites(self, serial):
-        """Add a TCP device serial to favorites (non-blocking connect)."""
+        """Add a TCP device serial to favorites (non-blocking connect).
+        The live device name is auto-saved as the nickname (rename later via
+        Manage favorites → Rename…)."""
         favs = load_favorites()
         if serial in favs:
             messagebox.showinfo("Already exists",
                 f"'{serial}' is already in favorites.", parent=self.root)
             return
+        nick = (self.live_names.get(serial) or "").strip()
+        if nick:
+            save_favorite_name(serial, nick)
         favs.append(serial)
         save_favorites(favs)
-        self.log(f"Added to favorites: {serial}")
+        self.log(f"Added to favorites: {self._fav_display(serial)}")
         self._update_fav_bar()
         # Auto-connect in background
         def work():
@@ -668,7 +788,7 @@ class App:
     def _set_status(self, serial, status):
         if serial in self.tree.get_children():
             vals = list(self.tree.item(serial, "values"))
-            vals[3] = status
+            vals[4] = status
             self.tree.item(serial, values=vals)
 
     def stop_all(self):
