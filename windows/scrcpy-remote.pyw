@@ -15,6 +15,10 @@ Features:
     - Favorites list: save TCP/IP devices for auto-connect on every launch
     - Nicknames / device names: favorites show "IP — name", device list has
       a Name column (favorite nickname first, else getprop device model)
+    - Per-device control panel: docks beside each scrcpy mirror window —
+      wake / power / sleep, screenshot, home / back / recents, menu,
+      notification shade, volume, stop
+    - Screen column: live awake/asleep wakefulness (dumpsys power)
 """
 import os
 import re
@@ -60,6 +64,55 @@ def find_adb():
     return None
 
 CREATE_NO_WINDOW = 0x08000000
+
+# --- Win32 window helpers: locate each device's scrcpy window (by owning
+# process PID — scrcpy titles windows with the device MODEL, which is
+# ambiguous when several identical devices are mirrored) so the control
+# panel can dock beside it. No-ops on non-Windows. ---
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _user32 = ctypes.windll.user32
+
+    def _enum_windows():
+        """[(hwnd, pid)] for all visible top-level windows."""
+        out = []
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            if _user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD()
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                out.append((hwnd, pid.value))
+            return True
+
+        _user32.EnumWindows(proc_type(_cb), 0)
+        return out
+
+    def _window_rect(hwnd):
+        r = wintypes.RECT()
+        _user32.GetWindowRect(hwnd, ctypes.byref(r))
+        return (r.left, r.top, r.right, r.bottom)
+
+    def _is_iconic(hwnd):
+        return bool(_user32.IsIconic(hwnd))
+
+    def _is_window(hwnd):
+        return bool(_user32.IsWindow(hwnd))
+else:
+    def _enum_windows():
+        return []
+
+    def _window_rect(hwnd):
+        return (0, 0, 0, 0)
+
+    def _is_iconic(hwnd):
+        return False
+
+    def _is_window(hwnd):
+        return False
+
 
 # --- Favorites storage ---------------------------------------------------
 def _config_dir():
@@ -233,6 +286,21 @@ def get_device_name(adb, serial, timeout=4):
         return ""
 
 
+def get_screen_state(adb, serial, timeout=5):
+    """Live screen wakefulness via 'dumpsys power' → 'awake'/'asleep'/'dozing'/''."""
+    try:
+        out = subprocess.check_output(
+            [adb, "-s", serial, "shell", "dumpsys power"],
+            timeout=timeout,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        ).decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    m = re.search(r"mWakefulness=(\w+)", out)
+    return m.group(1).lower() if m else ""
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -243,6 +311,10 @@ class App:
         self.running = {}          # serial -> subprocess.Popen
         self.name_cache = {}       # serial -> friendly device name (getprop)
         self.live_names = {}       # serial -> name shown in the device list
+        self.control_panels = {}   # serial -> Toplevel control panel (docked beside scrcpy window)
+        self._hwnd_cache = {}      # serial -> scrcpy window HWND
+        self._panel_rects = {}     # serial -> last-seen scrcpy window rect (move detection)
+        self._closing = False      # set on quit; stops the pollers
 
         root.title("scrcpy — Android Remote Control")
         root.geometry("880x640")
@@ -274,19 +346,21 @@ class App:
         list_frame = ttk.LabelFrame(root, text="Connected devices", padding=6)
         list_frame.pack(fill="both", expand=True, padx=8, pady=4)
 
-        # Treeview with checkbox column + serial + name + model + transport + status
-        cols = ("serial", "name", "model", "transport", "status")
+        # Treeview with checkbox column + serial + name + model + transport + screen + status
+        cols = ("serial", "name", "model", "transport", "screen", "status")
         self.tree = ttk.Treeview(list_frame, columns=cols, selectmode="browse", show="headings")
         self.tree.heading("serial", text="Serial")
         self.tree.heading("name", text="Name")
         self.tree.heading("model", text="Model")
         self.tree.heading("transport", text="Transport")
+        self.tree.heading("screen", text="Screen")
         self.tree.heading("status", text="Status")
         self.tree.column("serial", width=170, anchor="w")
-        self.tree.column("name", width=150, anchor="w")
-        self.tree.column("model", width=90, anchor="w")
-        self.tree.column("transport", width=60, anchor="center")
-        self.tree.column("status", width=100, anchor="w")
+        self.tree.column("name", width=140, anchor="w")
+        self.tree.column("model", width=80, anchor="w")
+        self.tree.column("transport", width=55, anchor="center")
+        self.tree.column("screen", width=60, anchor="center")
+        self.tree.column("status", width=95, anchor="w")
         self.tree.pack(fill="both", expand=True)
 
         # Scrollbar
@@ -330,6 +404,9 @@ class App:
         log_sbar.pack(side="right", fill="y")
 
         self.refresh()
+        # Keep the Screen column (awake/asleep) live + control panels docked
+        self.root.after(10000, self._poll_screens)
+        self.root.after(2000, self._track_panels)
 
     # ---------- helpers ----------
     def log(self, msg):
@@ -357,7 +434,11 @@ class App:
                     if nm:
                         self.name_cache[serial] = nm
                 names[serial] = nm or model or ""
-            self.root.after(0, lambda: self._update_devices(devs, names))
+            # Live screen wakefulness (awake/asleep) — not cached, it changes.
+            screens = {}
+            for serial, _model, _transport in devs:
+                screens[serial] = get_screen_state(self.adb, serial)
+            self.root.after(0, lambda: self._update_devices(devs, names, screens))
 
         threading.Thread(target=scan, daemon=True).start()
 
@@ -579,9 +660,10 @@ class App:
             text = "  ·  ".join(self._fav_display(f, names, live) for f in favs)
             self.fav_label.configure(text=text, foreground="#666")
 
-    def _update_devices(self, devs, names=None):
+    def _update_devices(self, devs, names=None, screens=None):
         self.devices = devs
         self.live_names = names or {}
+        screens = screens or {}
         fav_names = load_favorite_names()
         self.tree.delete(*self.tree.get_children())
         self.check_vars.clear()
@@ -593,7 +675,7 @@ class App:
             # Favorite nickname wins; else the fetched device name; else model code
             name = fav_names.get(serial) or self.live_names.get(serial) or model
             self.tree.insert("", "end", iid=serial,
-                             values=(serial, name, model, transport, status))
+                             values=(serial, name, model, transport, screens.get(serial, ""), status))
             # Bind checkbox via tag — use a small trick: show a ☑/☐ prefix in serial column
             self._update_row_icon(serial)
 
@@ -663,6 +745,320 @@ class App:
             ok, _ = adb_connect_retry(self.adb, serial)
             self.root.after(0, self.refresh)
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------- device actions (key events / screenshot) ----------
+    def _adb_shell(self, serial, shell_cmd, timeout=8):
+        """Run one adb shell command; return (ok, output). Call from a worker thread."""
+        try:
+            out = subprocess.run(
+                [self.adb, "-s", serial, "shell", shell_cmd],
+                capture_output=True, timeout=timeout,
+                creationflags=CREATE_NO_WINDOW,
+            ).stdout.decode("utf-8", errors="replace")
+            return (True, out.strip())
+        except subprocess.TimeoutExpired:
+            return (False, "timed out")
+        except Exception as e:
+            return (False, str(e))
+
+    def send_keyevent(self, keycode, name, serials):
+        """'adb shell input keyevent <keycode>' to the given device serials."""
+        if not self.adb:
+            return
+        self.log(f"→ {name} ({keycode}) to {len(serials)} device(s)")
+
+        def work():
+            for s in serials:
+                ok, out = self._adb_shell(s, f"input keyevent {keycode}")
+                msg = f"[{'OK  ' if ok else 'FAIL'}] {s}: {name}" + ("" if ok else f" — {out}")
+                if ok:
+                    self.root.after(0, lambda m=msg: self.log(m))
+                else:
+                    self.root.after(0, lambda m=msg, ser=s: (
+                        self.log(m), self._toast(f"{name} failed — {ser}\n{out}", False)))
+            self.root.after(0, self._poll_screens_once)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def screenshot(self, serials):
+        """PNG screencap of the given devices → ~/Pictures/scrcpy-screenshots/.
+        Wakes the screen first (a suspended device screencaps black), retries
+        once on an empty capture, and reports via log line + toast popup."""
+        if not self.adb:
+            return
+        shot_dir = os.path.join(os.path.expanduser("~"), "Pictures", "scrcpy-screenshots")
+
+        def work():
+            os.makedirs(shot_dir, exist_ok=True)
+            for s in serials:
+                safe = re.sub(r"[^A-Za-z0-9._-]", "_", s)
+                path = os.path.join(shot_dir, f"{safe}-{time.strftime('%Y%m%d-%H%M%S')}.png")
+                try:
+                    size, err, r = 0, "", None
+                    for attempt in (1, 2):
+                        # Wake first: an asleep/suspended device screencaps black.
+                        self._adb_shell(s, "input keyevent KEYCODE_WAKEUP", timeout=5)
+                        time.sleep(1.0 if attempt == 1 else 1.5)
+                        # exec-out (not shell) keeps the PNG binary-safe on Windows.
+                        with open(path, "wb") as f:
+                            r = subprocess.run(
+                                [self.adb, "-s", s, "exec-out", "screencap", "-p"],
+                                stdout=f, stderr=subprocess.PIPE, timeout=25,
+                                creationflags=CREATE_NO_WINDOW,
+                            )
+                        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+                        size = os.path.getsize(path)
+                        if size >= 1024:
+                            break
+                    if size < 1024:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                        detail = err or "empty capture — device may be deeply suspended"
+                        msg = f"[FAIL] {s}: screenshot — {detail}"
+                        self.root.after(0, lambda m=msg, ser=s: (
+                            self.log(m), self._toast(f"Screenshot failed — {ser}\n{detail}", False)))
+                    else:
+                        msg = f"[OK  ] screenshot: {path} ({size // 1024} KB)"
+                        self.root.after(0, lambda m=msg, p=path: (
+                            self.log(m), self._toast(f"Screenshot saved →\n{p}", True)))
+                except Exception as e:
+                    msg = f"[FAIL] {s}: screenshot — {e}"
+                    self.root.after(0, lambda m=msg, ser=s: (
+                        self.log(m), self._toast(f"Screenshot failed — {ser}\n{e}", False)))
+            self.root.after(0, self._poll_screens_once)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _toast(self, text, ok=True):
+        """Small transient topmost notification, bottom-right of the screen.
+        Replaces any toast already showing; auto-dismisses after 5 s."""
+        prev = getattr(self, "_toast_win", None)
+        if prev is not None:
+            try:
+                prev.destroy()
+            except tk.TclError:
+                pass
+        t = self._toast_win = tk.Toplevel(self.root)
+        t.overrideredirect(True)
+        try:
+            t.attributes("-topmost", True)
+            t.attributes("-alpha", 0.96)
+        except tk.TclError:
+            pass
+        fg = "#146b2d" if ok else "#a51010"
+        bg = "#eefbf1" if ok else "#fdeeee"
+        tk.Label(t, text=text, fg=fg, bg=bg, padx=12, pady=8,
+                 font=("Segoe UI", 9, "bold"), wraplength=430,
+                 justify="left").pack()
+        t.update_idletasks()
+        sw, sh = t.winfo_screenwidth(), t.winfo_screenheight()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        t.geometry(f"+{max(4, sw - w - 24)}+{max(4, sh - h - 64)}")
+        t.after(5000, lambda: self._toast_dismiss(t))
+
+    def _toast_dismiss(self, t):
+        try:
+            if getattr(self, "_toast_win", None) is t:
+                self._toast_win = None
+                t.destroy()
+        except (tk.TclError, AttributeError):
+            pass
+
+    # ---------- per-device control strips (docked beside each scrcpy window) ----------
+    def _show_control_panel(self, serial):
+        """Open (or reuse) the vertical control strip for one mirrored device."""
+        old = self.control_panels.get(serial)
+        if old is not None and old.winfo_exists():
+            old.lift()
+            return
+        fav_names = load_favorite_names()
+        name = fav_names.get(serial) or self.live_names.get(serial) or serial
+        panel = tk.Toplevel(self.root)
+        panel.overrideredirect(True)  # frameless: Windows enforces a 120px min
+                                      # width on captioned windows; frameless
+                                      # strips can hug narrow side gaps
+        panel.title(name)
+        try:
+            panel.attributes("-topmost", True)   # never hidden behind the mirror
+        except tk.TclError:
+            pass
+        self.control_panels[serial] = panel
+        panel.protocol("WM_DELETE_WINDOW", lambda s=serial: self._close_control_panel(s))
+
+        inner = ttk.Frame(panel, padding=(3, 4))
+        inner.pack(fill="both", expand=True)
+        try:
+            ttk.Style().configure("Strip.TButton", font=("Segoe UI", 8), padding=2)
+        except tk.TclError:
+            pass
+        # Header: device name + close button (frameless → no title bar),
+        # and drag-to-move on the header.
+        hdr = ttk.Frame(inner)
+        hdr.grid(row=0, column=0, sticky="ew", pady=(0, 3))
+        hdr.columnconfigure(0, weight=1)
+        ttk.Label(hdr, text=name, font=("Segoe UI", 8, "bold")).grid(
+            row=0, column=0, sticky="w")
+        ttk.Button(hdr, text="×", width=2, style="Strip.TButton",
+                   command=lambda s=serial: self._close_control_panel(s)).grid(
+            row=0, column=1, padx=(2, 0))
+        drag_off = [0, 0]
+
+        def _drag_start(e):
+            drag_off[0] = e.x_root - panel.winfo_x()
+            drag_off[1] = e.y_root - panel.winfo_y()
+
+        def _drag_move(e):
+            panel.geometry(f"+{e.x_root - drag_off[0]}+{e.y_root - drag_off[1]}")
+
+        for wdg in (hdr, *hdr.winfo_children()):
+            wdg.bind("<Button-1>", _drag_start)
+            wdg.bind("<B1-Motion>", _drag_move)
+        buttons = [
+            ("Wake", "KEYCODE_WAKEUP", "wake"),
+            ("Power", "KEYCODE_POWER", "power toggle"),
+            ("Sleep", "KEYCODE_SLEEP", "sleep"),
+            ("Screenshot", None, None),
+            ("Home", "KEYCODE_HOME", "home"),
+            ("Back", "KEYCODE_BACK", "back"),
+            ("Recents", "KEYCODE_APP_SWITCH", "recents"),
+            ("Menu", "KEYCODE_MENU", "menu"),
+            ("Notif", "KEYCODE_EXPAND", "notification shade"),
+            ("Vol -", "KEYCODE_VOLUME_DOWN", "volume down"),
+            ("Vol +", "KEYCODE_VOLUME_UP", "volume up"),
+            ("Stop", None, None),
+        ]
+        for r, (txt, keycode, label) in enumerate(buttons):
+            if txt == "Screenshot":
+                cmd = lambda s=serial: self.screenshot([s])
+            elif txt == "Stop":
+                cmd = lambda s=serial: self._stop_mirror(s)
+            else:
+                cmd = lambda kc=keycode, lb=label, s=serial: self.send_keyevent(kc, lb, [s])
+            ttk.Button(inner, text=txt, command=cmd, style="Strip.TButton").grid(
+                row=r + 1, column=0, sticky="ew", padx=1, pady=2)
+        inner.columnconfigure(0, weight=1)
+        panel.update_idletasks()
+        self._position_panel(panel, serial)
+        self.log(f"Control strip for {name} — docked beside its scrcpy window")
+
+    def _close_control_panel(self, serial):
+        panel = self.control_panels.pop(serial, None)
+        self._hwnd_cache.pop(serial, None)
+        self._panel_rects.pop(serial, None)
+        if panel is not None:
+            try:
+                panel.destroy()
+            except tk.TclError:
+                pass
+
+    def _stop_mirror(self, serial):
+        p = self.running.get(serial)
+        if p is not None and p.poll() is None:
+            self.log(f"Stopping scrcpy for {serial}")
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _scrcpy_hwnd(self, serial):
+        """HWND of the device's scrcpy window, matched by owning process PID."""
+        hwnd = self._hwnd_cache.get(serial)
+        if hwnd and _is_window(hwnd):
+            return hwnd
+        p = self.running.get(serial)
+        if p is None or p.poll() is not None:
+            return None
+        for w, pid in _enum_windows():
+            if pid == p.pid:
+                self._hwnd_cache[serial] = w
+                return w
+        return None
+
+    def _position_panel(self, panel, serial):
+        """Dock the control strip RIGHT BESIDE the device's scrcpy window.
+        Preference: flush right of the mirror → flush left → hugging the
+        mirror's right edge (fullscreen mirrors). Strip width adapts to the
+        room available. Fallback when the mirror isn't up yet: right of the
+        main window. The strip is frameless (overrideredirect), so the Win32
+        outer rect == client rect; FRAME is just a small safety allowance."""
+        try:
+            sw = panel.winfo_screenwidth()
+            sh = panel.winfo_screenheight()
+            ph = panel.winfo_reqheight()
+        except tk.TclError:
+            return
+        FRAME = 2             # frameless: outer == client, tiny safety margin
+        MINW, MAXW = 72, 170  # client width bounds
+        hwnd = self._scrcpy_hwnd(serial)
+        if hwnd and not _is_iconic(hwnd):
+            left, top, right, bottom = _window_rect(hwnd)
+            self._panel_rects[serial] = (left, top, right, bottom)
+            if right + 4 + MINW + FRAME <= sw:      # room on the right?
+                w = min(sw - right - 4 - FRAME, MAXW)
+                x = right + 4
+            elif left - 4 - MINW - FRAME >= 0:      # room on the left?
+                w = min(left - 4 - FRAME, MAXW)
+                x = left - 4 - FRAME - w
+            else:                                   # fullscreen mirror → hug
+                w = MINW                            # its right edge instead
+                x = right - FRAME - w - 2
+            w = max(MINW, w)
+            x = max(2, min(x, sw - w - FRAME - 2))
+            y = max(2, min(top + 2, sh - ph - 44))
+            panel.geometry(f"{w}x{ph}+{x}+{y}")
+            return
+        # Fallback: right of the main window
+        w = MINW
+        x = self.root.winfo_rootx() + max(self.root.winfo_width(), 200) + 8
+        y = self.root.winfo_rooty()
+        if x + w + FRAME > sw - 10:
+            x = max(4, sw - w - FRAME - 10)
+        panel.geometry(f"{w}x{ph}+{x}+{y}")
+
+    def _track_panels(self):
+        """Every 2s: keep each control panel docked beside its (possibly moved)
+        scrcpy window. Only repositions when the mirror window itself moves,
+        so the user can still drag the panel freely."""
+        if getattr(self, "_closing", False):
+            return
+        for serial, panel in list(self.control_panels.items()):
+            if not panel.winfo_exists():
+                self.control_panels.pop(serial, None)
+                continue
+            hwnd = self._scrcpy_hwnd(serial)
+            if hwnd and not _is_iconic(hwnd):
+                rect = _window_rect(hwnd)
+                if self._panel_rects.get(serial) != rect:
+                    self._position_panel(panel, serial)
+        self.root.after(2000, self._track_panels)
+
+    # ---------- live screen-state (awake/asleep) ----------
+    def _poll_screens(self):
+        """Periodic: refresh the Screen column for all listed devices."""
+        if getattr(self, "_closing", False):
+            return
+        self._poll_screens_once()
+        self.root.after(10000, self._poll_screens)
+
+    def _poll_screens_once(self):
+        if getattr(self, "_closing", False):
+            return
+        serials = list(self.tree.get_children())
+        if serials and self.adb:
+            def work():
+                for s in serials:
+                    st = get_screen_state(self.adb, s)
+                    self.root.after(0, lambda ser=s, v=st: self._set_screen(ser, v))
+            threading.Thread(target=work, daemon=True).start()
+
+    def _set_screen(self, serial, state):
+        if serial in self.tree.get_children():
+            vals = list(self.tree.item(serial, "values"))
+            if len(vals) >= 6:
+                vals[4] = state or "?"
+                self.tree.item(serial, values=vals)
 
     # ---------- selection ----------
     def on_tree_click(self, event):
@@ -749,6 +1145,8 @@ class App:
                 self.running[serial] = p
                 self._set_status(serial, "running")
                 self.log(f"Launched scrcpy for {serial}")
+                # Dock a control panel beside the mirror window once it appears
+                self.root.after(0, lambda s=serial: self._show_control_panel(s))
 
                 # Tail the output thread (non-blocking)
                 dev_serial = serial  # capture for closure
@@ -778,6 +1176,7 @@ class App:
 
     def _on_exit(self, serial, rc):
         self.running.pop(serial, None)
+        self._close_control_panel(serial)
         if rc == 0:
             self._set_status(serial, "stopped")
             self.log(f"scrcpy for {serial} exited (code 0)")
@@ -788,7 +1187,7 @@ class App:
     def _set_status(self, serial, status):
         if serial in self.tree.get_children():
             vals = list(self.tree.item(serial, "values"))
-            vals[4] = status
+            vals[5] = status
             self.tree.item(serial, values=vals)
 
     def stop_all(self):
@@ -803,6 +1202,7 @@ class App:
 
     # ---------- window close ----------
     def on_close(self):
+        self._closing = True
         if self.running:
             if messagebox.askyesno("Quit", "Stop running scrcpy windows and quit?"):
                 self.stop_all()
