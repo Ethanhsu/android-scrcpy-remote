@@ -15,9 +15,9 @@ Features:
     - Favorites list: save TCP/IP devices for auto-connect on every launch
     - Nicknames / device names: favorites show "IP — name", device list has
       a Name column (favorite nickname first, else getprop device model)
-    - Per-device control panel: docks beside each scrcpy mirror window —
-      wake / power / sleep, screenshot, home / back / recents, menu,
-      notification shade, volume, stop
+    - Per-device control panel: docks beside each scrcpy mirror window and
+      follows it across monitors — wake / power / sleep, screenshot,
+      home / back / recents, menu, notification shade, rotate, volume, stop
     - Screen column: live awake/asleep wakefulness (dumpsys power)
 """
 import os
@@ -65,6 +65,12 @@ def find_adb():
 
 CREATE_NO_WINDOW = 0x08000000
 
+# Control-strip geometry: fixed width, docked FLUSH against the mirror
+# (zero gap), exactly as tall as the mirror window. When the mirror is
+# maximized/fullscreen with no room beside it, the mirror is narrowed by
+# STRIP_W so mirror + strip fit side by side on the monitor.
+STRIP_W = 96
+
 # --- Win32 window helpers: locate each device's scrcpy window (by owning
 # process PID — scrcpy titles windows with the device MODEL, which is
 # ambiguous when several identical devices are mirrored) so the control
@@ -100,6 +106,56 @@ if os.name == "nt":
 
     def _is_window(hwnd):
         return bool(_user32.IsWindow(hwnd))
+
+    # Virtual desktop bounds (all monitors combined). Tk's
+    # winfo_screenwidth()/height() only report the PRIMARY monitor, which
+    # breaks panel docking when a mirror window lives on an extended display.
+    def _virtual_screen_rect():
+        x = _user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+        y = _user32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+        w = _user32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+        h = _user32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+        return (x, y, x + w, y + h)
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD)]
+
+    _user32.MonitorFromWindow.restype = wintypes.HANDLE
+    _user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    _user32.GetMonitorInfoW.restype = wintypes.BOOL
+    _user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE,
+                                        ctypes.POINTER(_MONITORINFO)]
+
+    def _monitor_rect(hwnd):
+        """Rect of the monitor a window sits on (virtual-screen coords).
+        Falls back to the whole virtual desktop on error."""
+        try:
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(mi)
+            mon = _user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+            if mon and _user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+                r = mi.rcMonitor
+                return (r.left, r.top, r.right, r.bottom)
+        except Exception:
+            pass
+        return _virtual_screen_rect()
+
+    # --- Window manipulation: when a maximized/fullscreen mirror leaves no
+    # room beside it for the control strip, the mirror window is narrowed by
+    # STRIP_W so mirror + strip fit side by side on that monitor. ---
+    _user32.MoveWindow.restype = wintypes.BOOL
+    _user32.MoveWindow.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, wintypes.BOOL]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.IsZoomed.restype = wintypes.BOOL
+    _user32.IsZoomed.argtypes = [wintypes.HWND]
+
+    def _is_zoomed(hwnd):
+        return bool(_user32.IsZoomed(hwnd))
 else:
     def _enum_windows():
         return []
@@ -111,6 +167,15 @@ else:
         return False
 
     def _is_window(hwnd):
+        return False
+
+    def _virtual_screen_rect():
+        return (0, 0, 0, 0)
+
+    def _monitor_rect(hwnd):
+        return _virtual_screen_rect()
+
+    def _is_zoomed(hwnd):
         return False
 
 
@@ -314,6 +379,8 @@ class App:
         self.control_panels = {}   # serial -> Toplevel control panel (docked beside scrcpy window)
         self._hwnd_cache = {}      # serial -> scrcpy window HWND
         self._panel_rects = {}     # serial -> last-seen scrcpy window rect (move detection)
+        self._panel_labels = {}    # serial -> header label widget of the strip
+        self._panel_base_names = {}  # serial -> strip header text (without "— mirror stopped")
         self._closing = False      # set on quit; stops the pollers
 
         root.title("scrcpy — Android Remote Control")
@@ -406,7 +473,7 @@ class App:
         self.refresh()
         # Keep the Screen column (awake/asleep) live + control panels docked
         self.root.after(10000, self._poll_screens)
-        self.root.after(2000, self._track_panels)
+        self.root.after(200, self._track_panels)
 
     # ---------- helpers ----------
     def log(self, msg):
@@ -780,6 +847,70 @@ class App:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def send_notif(self, serials):
+        """Open the notification shade via 'cmd statusbar expand-notifications'.
+
+        The old KEYCODE_EXPAND keyevent is a legacy keycode that modern
+        Android no longer maps to the shade, so it silently did nothing.
+        The statusbar shell command talks to SystemUI directly and works on
+        AOSP and most OEM builds; fall back to the keyevent where it's absent.
+        """
+        if not self.adb:
+            return
+        self.log(f"→ notification shade to {len(serials)} device(s)")
+
+        def work():
+            for s in serials:
+                ok, out = self._adb_shell(s, "cmd statusbar expand-notifications")
+                unsupported = (not ok) or re.search(
+                    r"(?i)error|unknown|invalid|usage|not found", out)
+                if unsupported:
+                    ok, out = self._adb_shell(s, "input keyevent KEYCODE_EXPAND")
+                msg = f"[{'OK  ' if ok else 'FAIL'}] {s}: notification shade" + ("" if ok else f" — {out}")
+                if ok:
+                    self.root.after(0, lambda m=msg: self.log(m))
+                else:
+                    self.root.after(0, lambda m=msg, ser=s: (
+                        self.log(m), self._toast(f"Notif failed — {ser}\n{out}", False)))
+            self.root.after(0, self._poll_screens_once)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def send_rotate(self, serials):
+        """Cycle screen rotation: user_rotation 0°→90°→180°→270°→0°.
+
+        Writes 'settings put system user_rotation N' (N = 0..3). Auto-rotate
+        (accelerometer_rotation=1) would instantly override the manual value,
+        so it is switched off when active — and the log says so.
+        """
+        if not self.adb:
+            return
+        names = {0: "0°", 1: "90°", 2: "180°", 3: "270°"}
+
+        def work():
+            for s in serials:
+                ok, out = self._adb_shell(s, "settings get system user_rotation")
+                try:
+                    cur = int(out.strip())
+                except ValueError:
+                    cur = 0
+                nxt = (cur + 1) % 4
+                auto = self._adb_shell(s, "settings get system accelerometer_rotation")[1]
+                if auto.strip() == "1":
+                    self._adb_shell(s, "settings put system accelerometer_rotation 0")
+                    self.root.after(0, lambda m=f"[{s}] auto-rotate off — manual rotation now sticks": self.log(m))
+                ok2, out2 = self._adb_shell(s, f"settings put system user_rotation {nxt}")
+                if ok2:
+                    msg = f"[OK  ] {s}: rotation {names.get(cur, '?')} → {names[nxt]}"
+                    self.root.after(0, lambda m=msg: self.log(m))
+                else:
+                    msg = f"[FAIL] {s}: rotation change — {out2}"
+                    self.root.after(0, lambda m=msg, ser=s, o=out2: (
+                        self.log(m), self._toast(f"Rotate failed — {ser}\n{o}", False)))
+            self.root.after(0, self._poll_screens_once)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def screenshot(self, serials):
         """PNG screencap of the given devices → ~/Pictures/scrcpy-screenshots/.
         Wakes the screen first (a suspended device screencaps black), retries
@@ -817,15 +948,18 @@ class App:
                             pass
                         detail = err or "empty capture — device may be deeply suspended"
                         msg = f"[FAIL] {s}: screenshot — {detail}"
-                        self.root.after(0, lambda m=msg, ser=s: (
-                            self.log(m), self._toast(f"Screenshot failed — {ser}\n{detail}", False)))
+                        self.root.after(0, lambda m=msg, ser=s, d=detail: (
+                            self.log(m), self._toast(f"Screenshot failed — {ser}\n{d}", False)))
                     else:
                         msg = f"[OK  ] screenshot: {path} ({size // 1024} KB)"
                         self.root.after(0, lambda m=msg, p=path: (
                             self.log(m), self._toast(f"Screenshot saved →\n{p}", True)))
                 except Exception as e:
                     msg = f"[FAIL] {s}: screenshot — {e}"
-                    self.root.after(0, lambda m=msg, ser=s: (
+                    estr = str(e)
+                    # capture estr: the exception var 'e' is unbound after the
+                    # except block, so the deferred lambda must not reference it
+                    self.root.after(0, lambda m=msg, ser=s, e=estr: (
                         self.log(m), self._toast(f"Screenshot failed — {ser}\n{e}", False)))
             self.root.after(0, self._poll_screens_once)
 
@@ -872,6 +1006,14 @@ class App:
         old = self.control_panels.get(serial)
         if old is not None and old.winfo_exists():
             old.lift()
+            # reset a "— mirror stopped" header left over from a previous exit
+            lbl = self._panel_labels.get(serial)
+            base = self._panel_base_names.get(serial)
+            if lbl is not None and base:
+                try:
+                    lbl.configure(text=base)
+                except tk.TclError:
+                    pass
             return
         fav_names = load_favorite_names()
         name = fav_names.get(serial) or self.live_names.get(serial) or serial
@@ -898,8 +1040,10 @@ class App:
         hdr = ttk.Frame(inner)
         hdr.grid(row=0, column=0, sticky="ew", pady=(0, 3))
         hdr.columnconfigure(0, weight=1)
-        ttk.Label(hdr, text=name, font=("Segoe UI", 8, "bold")).grid(
-            row=0, column=0, sticky="w")
+        name_lbl = ttk.Label(hdr, text=name, font=("Segoe UI", 8, "bold"))
+        name_lbl.grid(row=0, column=0, sticky="w")
+        self._panel_labels[serial] = name_lbl
+        self._panel_base_names[serial] = name
         ttk.Button(hdr, text="×", width=2, style="Strip.TButton",
                    command=lambda s=serial: self._close_control_panel(s)).grid(
             row=0, column=1, padx=(2, 0))
@@ -924,7 +1068,8 @@ class App:
             ("Back", "KEYCODE_BACK", "back"),
             ("Recents", "KEYCODE_APP_SWITCH", "recents"),
             ("Menu", "KEYCODE_MENU", "menu"),
-            ("Notif", "KEYCODE_EXPAND", "notification shade"),
+            ("Notif", None, "notification shade"),
+            ("Rotate", None, "rotate screen 90°"),
             ("Vol -", "KEYCODE_VOLUME_DOWN", "volume down"),
             ("Vol +", "KEYCODE_VOLUME_UP", "volume up"),
             ("Stop", None, None),
@@ -934,11 +1079,18 @@ class App:
                 cmd = lambda s=serial: self.screenshot([s])
             elif txt == "Stop":
                 cmd = lambda s=serial: self._stop_mirror(s)
+            elif txt == "Notif":
+                cmd = lambda s=serial: self.send_notif([s])
+            elif txt == "Rotate":
+                cmd = lambda s=serial: self.send_rotate([s])
             else:
                 cmd = lambda kc=keycode, lb=label, s=serial: self.send_keyevent(kc, lb, [s])
             ttk.Button(inner, text=txt, command=cmd, style="Strip.TButton").grid(
-                row=r + 1, column=0, sticky="ew", padx=1, pady=2)
+                row=r + 1, column=0, sticky="nsew", padx=2, pady=2)
         inner.columnconfigure(0, weight=1)
+        # buttons share the strip's full height (the strip matches the mirror's)
+        for r in range(1, len(buttons) + 1):
+            inner.grid_rowconfigure(r, weight=1)
         panel.update_idletasks()
         self._position_panel(panel, serial)
         self.log(f"Control strip for {name} — docked beside its scrcpy window")
@@ -947,6 +1099,8 @@ class App:
         panel = self.control_panels.pop(serial, None)
         self._hwnd_cache.pop(serial, None)
         self._panel_rects.pop(serial, None)
+        self._panel_labels.pop(serial, None)
+        self._panel_base_names.pop(serial, None)
         if panel is not None:
             try:
                 panel.destroy()
@@ -976,51 +1130,90 @@ class App:
                 return w
         return None
 
-    def _position_panel(self, panel, serial):
-        """Dock the control strip RIGHT BESIDE the device's scrcpy window.
-        Preference: flush right of the mirror → flush left → hugging the
-        mirror's right edge (fullscreen mirrors). Strip width adapts to the
-        room available. Fallback when the mirror isn't up yet: right of the
-        main window. The strip is frameless (overrideredirect), so the Win32
-        outer rect == client rect; FRAME is just a small safety allowance."""
+    def _narrow_mirror_for_strip(self, hwnd, left, top, right, bottom, strip_w):
+        """No room beside the mirror (maximized/fullscreen): narrow the mirror
+        window from the right by the strip width so mirror + strip fit side by
+        side on the monitor. Mirrors are never narrowed below 480 px. Returns
+        True when a resize was issued — the re-dock follows on the next poll.
+        """
         try:
-            sw = panel.winfo_screenwidth()
-            sh = panel.winfo_screenheight()
-            ph = panel.winfo_reqheight()
+            new_w = (right - left) - strip_w - 4
+            if new_w < 480:
+                return False
+            if _is_zoomed(hwnd):
+                # MoveWindow is ignored on maximized windows — restore first,
+                # then move once the restore has been processed.
+                _user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                self.root.after(150, lambda: self._move_mirror(
+                    hwnd, left, top, new_w, bottom - top))
+                return True
+            return self._move_mirror(hwnd, left, top, new_w, bottom - top)
+        except Exception:
+            return False
+
+    def _move_mirror(self, hwnd, x, y, w, h):
+        try:
+            if _is_window(hwnd):
+                return bool(_user32.MoveWindow(hwnd, x, y, w, h, True))
+        except Exception:
+            pass
+        return False
+
+    def _position_panel(self, panel, serial):
+        """Dock the control strip COMPLETELY BESIDE the device's scrcpy
+        window, glued to it: flush against the mirror's edge (zero gap),
+        exactly as tall as the mirror, on the mirror's own monitor. Bounds
+        come from MonitorFromWindow (the mirror's actual monitor), NOT Tk's
+        winfo_screenwidth() — which only reports the PRIMARY monitor and
+        used to yank the strip back to it whenever the mirror sat on an
+        extended display. If the mirror is maximized/fullscreen with no
+        room beside it, the mirror is narrowed by STRIP_W so mirror + strip
+        fit side by side. Fallback when the mirror isn't up yet: right of
+        the main window. The strip is frameless (overrideredirect), so the
+        Win32 outer rect == client rect; FRAME is a small safety margin."""
+        try:
+            reqh = panel.winfo_reqheight()
         except tk.TclError:
             return
         FRAME = 2             # frameless: outer == client, tiny safety margin
-        MINW, MAXW = 72, 170  # client width bounds
+        w = STRIP_W
         hwnd = self._scrcpy_hwnd(serial)
         if hwnd and not _is_iconic(hwnd):
             left, top, right, bottom = _window_rect(hwnd)
             self._panel_rects[serial] = (left, top, right, bottom)
-            if right + 4 + MINW + FRAME <= sw:      # room on the right?
-                w = min(sw - right - 4 - FRAME, MAXW)
-                x = right + 4
-            elif left - 4 - MINW - FRAME >= 0:      # room on the left?
-                w = min(left - 4 - FRAME, MAXW)
-                x = left - 4 - FRAME - w
-            else:                                   # fullscreen mirror → hug
-                w = MINW                            # its right edge instead
+            ml, mt, mr, mb = _monitor_rect(hwnd)   # mirror's monitor bounds
+            if right + FRAME + w <= mr:            # room on the right → flush
+                x = right + FRAME
+            elif left - FRAME - w >= ml:           # room on the left → flush
+                x = left - FRAME - w
+            elif self._narrow_mirror_for_strip(hwnd, left, top, right, bottom, w):
+                return   # mirror resized to make room; re-dock on next poll
+            else:           # mirror too narrow to shrink → hug its right edge
                 x = right - FRAME - w - 2
-            w = max(MINW, w)
-            x = max(2, min(x, sw - w - FRAME - 2))
-            y = max(2, min(top + 2, sh - ph - 44))
-            panel.geometry(f"{w}x{ph}+{x}+{y}")
+            # same height as the mirror, clamped to the monitor; on mirrors
+            # shorter than the buttons need, keep the natural button height
+            y = max(mt, min(top, mb - 4))
+            h = min(bottom, mb) - y
+            if h < reqh:
+                h = min(reqh, mb - y - 2)
+            x = max(ml, min(x, mr - w - FRAME))
+            panel.geometry(f"{w}x{h}+{x}+{y}")
             return
-        # Fallback: right of the main window
-        w = MINW
+        # Fallback: right of the main window (virtual-desktop clamped)
+        vx0, vy0, vx1, vy1 = _virtual_screen_rect()
         x = self.root.winfo_rootx() + max(self.root.winfo_width(), 200) + 8
         y = self.root.winfo_rooty()
-        if x + w + FRAME > sw - 10:
-            x = max(4, sw - w - FRAME - 10)
-        panel.geometry(f"{w}x{ph}+{x}+{y}")
+        if x + w + FRAME > vx1 - 10:
+            x = max(vx0 + 4, vx1 - w - FRAME - 10)
+        panel.geometry(f"{w}x{reqh}+{x}+{y}")
 
     def _track_panels(self):
-        """Every 2s: keep each control panel docked beside its (possibly moved)
-        scrcpy window. Only repositions when the mirror window itself moves,
-        so the user can still drag the panel freely."""
+        """Every 200ms: keep each control strip docked beside its (possibly
+        moved or resized) scrcpy window. Only repositions when the mirror
+        window itself changes, so the user can still drag the strip freely.
+        This poll REPLACED a ctypes WinEvent hook, which hard-crashed CPython
+        under resize-event bursts (device rotation) — see the Win32 helpers
+        note above."""
         if getattr(self, "_closing", False):
             return
         for serial, panel in list(self.control_panels.items()):
@@ -1032,7 +1225,7 @@ class App:
                 rect = _window_rect(hwnd)
                 if self._panel_rects.get(serial) != rect:
                     self._position_panel(panel, serial)
-        self.root.after(2000, self._track_panels)
+        self.root.after(200, self._track_panels)
 
     # ---------- live screen-state (awake/asleep) ----------
     def _poll_screens(self):
@@ -1176,13 +1369,29 @@ class App:
 
     def _on_exit(self, serial, rc):
         self.running.pop(serial, None)
-        self._close_control_panel(serial)
+        self._hwnd_cache.pop(serial, None)
+        self._panel_rects.pop(serial, None)
+        # KEEP the control strip: its buttons work over adb without the
+        # mirror, so a crashed/disconnected mirror must not take the buttons
+        # away ("cannot rotate further"). Mark it and park it beside the
+        # main window; re-mirroring the device re-docks and resets the label.
+        panel = self.control_panels.get(serial)
+        if panel is not None and panel.winfo_exists():
+            try:
+                lbl = self._panel_labels.get(serial)
+                base = self._panel_base_names.get(serial)
+                if lbl is not None and base:
+                    lbl.configure(text=f"{base} — mirror stopped")
+                panel.lift()
+                self._position_panel(panel, serial)
+            except tk.TclError:
+                pass
         if rc == 0:
             self._set_status(serial, "stopped")
-            self.log(f"scrcpy for {serial} exited (code 0)")
+            self.log(f"scrcpy for {serial} exited (code 0) — control strip kept (buttons still work)")
         else:
             self._set_status(serial, f"error ({rc})")
-            self.log(f"scrcpy for {serial} exited with error code {rc}")
+            self.log(f"scrcpy for {serial} exited with error code {rc} — control strip kept")
 
     def _set_status(self, serial, status):
         if serial in self.tree.get_children():
