@@ -379,8 +379,6 @@ class App:
         self.control_panels = {}   # serial -> Toplevel control panel (docked beside scrcpy window)
         self._hwnd_cache = {}      # serial -> scrcpy window HWND
         self._panel_rects = {}     # serial -> last-seen scrcpy window rect (move detection)
-        self._panel_labels = {}    # serial -> header label widget of the strip
-        self._panel_base_names = {}  # serial -> strip header text (without "— mirror stopped")
         self._closing = False      # set on quit; stops the pollers
 
         root.title("scrcpy — Android Remote Control")
@@ -1001,19 +999,18 @@ class App:
             pass
 
     # ---------- per-device control strips (docked beside each scrcpy window) ----------
-    def _show_control_panel(self, serial):
+    def _show_control_panel(self, serial, proc=None):
         """Open (or reuse) the vertical control strip for one mirrored device."""
+        cur = self.running.get(serial)
+        if proc is not None and (cur is not proc or proc.poll() is not None):
+            return
+        if cur is None or cur.poll() is not None:
+            return
         old = self.control_panels.get(serial)
         if old is not None and old.winfo_exists():
+            self._hwnd_cache.pop(serial, None)
+            self._panel_rects.pop(serial, None)
             old.lift()
-            # reset a "— mirror stopped" header left over from a previous exit
-            lbl = self._panel_labels.get(serial)
-            base = self._panel_base_names.get(serial)
-            if lbl is not None and base:
-                try:
-                    lbl.configure(text=base)
-                except tk.TclError:
-                    pass
             return
         fav_names = load_favorite_names()
         name = fav_names.get(serial) or self.live_names.get(serial) or serial
@@ -1042,8 +1039,6 @@ class App:
         hdr.columnconfigure(0, weight=1)
         name_lbl = ttk.Label(hdr, text=name, font=("Segoe UI", 8, "bold"))
         name_lbl.grid(row=0, column=0, sticky="w")
-        self._panel_labels[serial] = name_lbl
-        self._panel_base_names[serial] = name
         ttk.Button(hdr, text="×", width=2, style="Strip.TButton",
                    command=lambda s=serial: self._close_control_panel(s)).grid(
             row=0, column=1, padx=(2, 0))
@@ -1099,8 +1094,6 @@ class App:
         panel = self.control_panels.pop(serial, None)
         self._hwnd_cache.pop(serial, None)
         self._panel_rects.pop(serial, None)
-        self._panel_labels.pop(serial, None)
-        self._panel_base_names.pop(serial, None)
         if panel is not None:
             try:
                 panel.destroy()
@@ -1115,6 +1108,7 @@ class App:
                 p.terminate()
             except Exception:
                 pass
+        self._close_control_panel(serial)
 
     def _scrcpy_hwnd(self, serial):
         """HWND of the device's scrcpy window, matched by owning process PID."""
@@ -1218,7 +1212,11 @@ class App:
             return
         for serial, panel in list(self.control_panels.items()):
             if not panel.winfo_exists():
-                self.control_panels.pop(serial, None)
+                self._close_control_panel(serial)
+                continue
+            p = self.running.get(serial)
+            if p is None or p.poll() is not None:
+                self._close_control_panel(serial)
                 continue
             hwnd = self._scrcpy_hwnd(serial)
             if hwnd and not _is_iconic(hwnd):
@@ -1339,7 +1337,7 @@ class App:
                 self._set_status(serial, "running")
                 self.log(f"Launched scrcpy for {serial}")
                 # Dock a control panel beside the mirror window once it appears
-                self.root.after(0, lambda s=serial: self._show_control_panel(s))
+                self.root.after(0, lambda s=serial, proc=p: self._show_control_panel(s, proc))
 
                 # Tail the output thread (non-blocking)
                 dev_serial = serial  # capture for closure
@@ -1353,9 +1351,9 @@ class App:
                         pass
                     # When the process exits, update status
                     p.wait()
-                    if dev_serial in self.running:
+                    if self.running.get(dev_serial) is p:
                         rc = p.returncode
-                        self.root.after(0, lambda s=dev_serial, rc=rc: self._on_exit(s, rc))
+                        self.root.after(0, lambda s=dev_serial, rc=rc, proc=p: self._on_exit(s, rc, proc))
                 threading.Thread(target=tail, daemon=True).start()
 
             except Exception as e:
@@ -1367,31 +1365,17 @@ class App:
 
         threading.Thread(target=do_launch, daemon=True).start()
 
-    def _on_exit(self, serial, rc):
+    def _on_exit(self, serial, rc, proc=None):
+        if proc is not None and self.running.get(serial) is not proc:
+            return
         self.running.pop(serial, None)
-        self._hwnd_cache.pop(serial, None)
-        self._panel_rects.pop(serial, None)
-        # KEEP the control strip: its buttons work over adb without the
-        # mirror, so a crashed/disconnected mirror must not take the buttons
-        # away ("cannot rotate further"). Mark it and park it beside the
-        # main window; re-mirroring the device re-docks and resets the label.
-        panel = self.control_panels.get(serial)
-        if panel is not None and panel.winfo_exists():
-            try:
-                lbl = self._panel_labels.get(serial)
-                base = self._panel_base_names.get(serial)
-                if lbl is not None and base:
-                    lbl.configure(text=f"{base} — mirror stopped")
-                panel.lift()
-                self._position_panel(panel, serial)
-            except tk.TclError:
-                pass
+        self._close_control_panel(serial)
         if rc == 0:
             self._set_status(serial, "stopped")
-            self.log(f"scrcpy for {serial} exited (code 0) — control strip kept (buttons still work)")
+            self.log(f"scrcpy for {serial} exited (code 0)")
         else:
             self._set_status(serial, f"error ({rc})")
-            self.log(f"scrcpy for {serial} exited with error code {rc} — control strip kept")
+            self.log(f"scrcpy for {serial} exited with error code {rc}")
 
     def _set_status(self, serial, status):
         if serial in self.tree.get_children():
@@ -1407,7 +1391,10 @@ class App:
                 self._set_status(serial, "stopped")
             except Exception as e:
                 self.log(f"Error stopping {serial}: {e}")
-            del self.running[serial]
+            self.running.pop(serial, None)
+            self._close_control_panel(serial)
+        for serial in list(self.control_panels):
+            self._close_control_panel(serial)
 
     # ---------- window close ----------
     def on_close(self):
